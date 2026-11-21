@@ -19,6 +19,8 @@ of size n is (n, 1). A p leaf that a map reads row by row ((L, k), k >= 1, write
 from __future__ import annotations
 
 import contextlib
+import sys
+import threading
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
@@ -38,51 +40,124 @@ def _names(arr) -> List[str]:
 
 
 # ----------------------------------------------------------------------------- vmap -> lax.map
+# jax.vmap has no public hook, and its batched trace leaves no trace of the map in the jaxpr (only
+# batched primitives), so the map is caught where vmap_f applies it: jax._src.interpreters.batching.batch,
+# which vmap_f looks up at call time (a vmap built before the trace is caught too). The contract used:
+# batch(fun, axis_data, in_dims, out_dim_dests, ...) returns an object whose call_wrapped(*args_flat)
+# gives (outs_flat, out_dims). Everything else (extra arguments such as sum_match / transform_stack)
+# is forwarded untouched, and every case a lax.map cannot express exactly falls back to JAX's own
+# batching (correct values, just no stage map). `_probe` checks the contract once per process and
+# fails loudly if a JAX release breaks it.
+_PATCH_LOCK = threading.Lock()
+_PATCH = {"count": 0, "orig": None}
+_LOCAL = threading.local()          # per thread: .active (open contexts), .depth (map bodies entered)
+_PROBED: Dict[str, bool] = {}
+
+
+def _from_user_vmap() -> bool:
+    """True when batch() was called by jax.vmap's vmap_f, other than for the vmaps jax._src.api builds
+    itself (jacfwd, jacrev, hessian): those stay batched (a jacobian is not a stage map). False for
+    other callers of batching.batch (hijax)."""
+    f = sys._getframe(2)                        # _from_user_vmap <- _batch <- vmap_f
+    if f is None or f.f_code.co_name != "vmap_f" or f.f_globals.get("__name__") != "jax._src.api":
+        return False
+    f = f.f_back
+    while f is not None and f.f_globals.get("__name__") in ("jax._src.traceback_util", "functools"):
+        f = f.f_back                            # api_boundary's wrapper
+    return f is None or f.f_globals.get("__name__") != "jax._src.api"
+
+
+class _AsMap:
+    """Stands in for batch(...)'s result: call_wrapped runs fun under lax.map over the mapped axes."""
+
+    def __init__(self, fun, in_dims, out_dim_dests, sum_match):
+        self.fun, self.in_dims, self.out_dim_dests, self.sum_match = fun, in_dims, out_dim_dests, sum_match
+
+    def call_wrapped(self, *args):
+        dims = self.in_dims() if callable(self.in_dims) else self.in_dims
+        mapped = [jnp.moveaxis(a, d, 0) for a, d in zip(args, dims) if d is not None]
+
+        def body(xs):
+            it = iter(xs)
+            full = [next(it) if d is not None else a for a, d in zip(args, dims)]
+            _LOCAL.depth += 1
+            try:
+                return list(self.fun.call_wrapped(*full))
+            finally:
+                _LOCAL.depth -= 1
+        outs = lax.map(body, mapped)
+        dests = self.out_dim_dests() if callable(self.out_dim_dests) else self.out_dim_dests
+        res = []
+        for o, d in zip(outs, dests):
+            if d is None:
+                if not self.sum_match:
+                    raise StagingError("vmap_as_map: out_axes=None (an unmapped output) is only supported "
+                                       "with sum_match=True; return it mapped, or compute it outside the vmap")
+                res.append(jnp.sum(o, axis=0))
+            elif isinstance(d, int):
+                res.append(jnp.moveaxis(o, 0, d))
+            else:
+                raise StagingError(f"vmap_as_map: unsupported out_axes entry {d!r}")
+        return res, list(dests)
+
+
+def _no_axis_name(name) -> bool:
+    from jax._src import core
+    return name is None or name is getattr(core, "no_axis_name", None)
+
+
+def _batch(fun, axis_data, in_dims, out_dim_dests, *args, **kwargs):
+    orig = _PATCH["orig"]
+    if not getattr(_LOCAL, "active", 0) or _LOCAL.depth > 0 or not _from_user_vmap():
+        return orig(fun, axis_data, in_dims, out_dim_dests, *args, **kwargs)
+    dims = in_dims() if callable(in_dims) else in_dims
+    plain = all(d is None or (isinstance(d, int) and not isinstance(d, bool)) for d in dims)
+    if (not plain or all(d is None for d in dims)            # ragged / spec axes; axis_size only
+            or not _no_axis_name(getattr(axis_data, "name", None))  # axis_name: collectives need batching
+            or getattr(axis_data, "spmd_name", None)):
+        return orig(fun, axis_data, in_dims, out_dim_dests, *args, **kwargs)
+    sum_match = kwargs.get("sum_match", args[0] if args else False)
+    return _AsMap(fun, dims, out_dim_dests, sum_match)
+
+
+def _probe():
+    """Fail loudly when this JAX no longer routes a user jax.vmap through batching.batch as assumed."""
+    if _PROBED.get(jax.__version__):
+        return
+    jaxpr = jax.make_jaxpr(jax.vmap(lambda a, b: a * b, in_axes=(1, None)))(jnp.zeros((3, 2)), 1.0)
+    if not any(e.primitive.name == "scan" for e in jaxpr.jaxpr.eqns):
+        raise RuntimeError(
+            f"cusadi2.jax.vmap_as_map: jax {jax.__version__} no longer routes jax.vmap through "
+            "jax._src.interpreters.batching.batch, so a vmap would not become a stage map. Pin jax to the "
+            "last version that works and update cusadi2/jax/to_mx.py (see tests/test_vmap_as_map.py).")
+    _PROBED[jax.__version__] = True
+
+
 @contextlib.contextmanager
 def vmap_as_map():
-    """While tracing: every top-level jax.vmap is traced as lax.map over its mapped arguments (the
-    body stays one sub-jaxpr instead of batched primitives). Nested vmaps (inside a map body, e.g.
-    in library code) keep JAX's own batching. Works however vmap was imported: it replaces
-    jax._src.interpreters.batching.batch, which jax.vmap looks up at call time."""
+    """While tracing (in this thread): every jax.vmap called from user code is traced as lax.map over
+    its mapped arguments, so the body stays one sub-jaxpr (a stage map) instead of batched primitives.
+    Kept as JAX's own batching: vmaps nested in a map body, the vmaps inside jacfwd / jacrev / hessian,
+    and vmaps a lax.map cannot express (axis_name / spmd_axis_name, only axis_size, non-integer
+    in_axes). out_axes=None is supported only with sum_match=True."""
     from jax._src.interpreters import batching
-    orig = batching.batch
-    depth = [0]
-
-    class _AsMap:
-        def __init__(self, fun, axis_data, in_dims, out_dim_dests, sum_match=False):
-            self.fun, self.in_dims, self.out_dim_dests = fun, in_dims, out_dim_dests
-
-        def call_wrapped(self, *args):
-            dims = self.in_dims() if callable(self.in_dims) else self.in_dims
-            if any(d is not None and not isinstance(d, int) for d in dims):
-                raise StagingError("vmap_as_map: only integer / None in_axes")
-            mapped = [jnp.moveaxis(a, d, 0) for a, d in zip(args, dims) if d is not None]
-
-            def body(xs):
-                it = iter(xs)
-                full = [next(it) if d is not None else a for a, d in zip(args, dims)]
-                depth[0] += 1
-                try:
-                    return list(self.fun.call_wrapped(*full))
-                finally:
-                    depth[0] -= 1
-            outs = lax.map(body, mapped)
-            dests = self.out_dim_dests() if callable(self.out_dim_dests) else self.out_dim_dests
-            if any(d is None or not isinstance(d, int) for d in dests):
-                raise StagingError("vmap_as_map: only integer out_axes")
-            return [jnp.moveaxis(o, 0, d) for o, d in zip(outs, dests)], list(dests)
-
-    def batch(fun, axis_data, in_dims, out_dim_dests, sum_match=False):
-        if depth[0] > 0:
-            return orig(fun, axis_data, in_dims, out_dim_dests, sum_match=sum_match)
-        return _AsMap(fun, axis_data, in_dims, out_dim_dests, sum_match)
-
-    batching.batch = batch
+    with _PATCH_LOCK:
+        if _PATCH["count"] == 0:
+            _PATCH["orig"] = batching.batch
+            batching.batch = _batch
+        _PATCH["count"] += 1
+    prev = (getattr(_LOCAL, "active", 0), getattr(_LOCAL, "depth", 0))
+    _LOCAL.active, _LOCAL.depth = prev[0] + 1, 0
     try:
+        _probe()
         yield
     finally:
-        batching.batch = orig
-
+        _LOCAL.active, _LOCAL.depth = prev
+        with _PATCH_LOCK:
+            _PATCH["count"] -= 1
+            if _PATCH["count"] == 0:
+                batching.batch = _PATCH["orig"]
+                _PATCH["orig"] = None
 
 
 # ----------------------------------------------------------------------------- translator

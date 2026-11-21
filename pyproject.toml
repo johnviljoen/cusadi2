@@ -11,7 +11,7 @@ requires = [
     "cmake>=3.26",
     "casadi",
     "numpy",
-    "jax>=0.8",
+    "jax>=0.10.2",
     "nvidia-cuda-nvcc>=13,<14",
     "nvidia-cuda-runtime>=13,<14",
     "nvidia-cuda-cccl>=13,<14",
@@ -35,7 +35,7 @@ dependencies = ["casadi", "numpy", "nvidia-cuda-runtime>=13,<14"]
 
 [project.optional-dependencies]
 # cusadi2.jax.jax_function: JAX with the CUDA 13 plugin (runtime side of the extension)
-jax = ["jax[cuda13]>=0.8", "mujoco"]
+jax = ["jax[cuda13]>=0.10.2", "mujoco"]
 test = ["pytest"]
 # examples/jax: MuJoCo parses the models and provides reference values; MJX is the dynamics
 examples = ["mujoco", "mujoco-mjx"]
@@ -43,7 +43,7 @@ examples = ["mujoco", "mujoco-mjx"]
 [dependency-groups]
 # nvidia-cudss-cu13 1.x: cuipm (~/code/cuipm, the consumer of the exported plans) links cuDSS 1.x;
 # its tests run with LD_LIBRARY_PATH pointing at this venv's nvidia/cu13/lib
-dev = ["pytest", "jax[cuda13]>=0.8", "nvidia-cudss-cu13>=1,<2"]
+dev = ["pytest", "jax[cuda13]>=0.10.2", "nvidia-cudss-cu13>=1,<2"]
 
 [tool.scikit-build]
 minimum-version = "build-system.requires"
