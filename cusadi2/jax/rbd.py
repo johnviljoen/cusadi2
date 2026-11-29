@@ -70,6 +70,25 @@ def quat_integrate(q, w, dt):
     return quat_mul(q, dq)
 
 
+def quat_conj(q):
+    return jnp.array([q[0], -q[1], -q[2], -q[3]])
+
+
+def quat_log(q):
+    """Rotation vector of a unit quaternion (wxyz), the inverse of quat_integrate(1, ., 1): MuJoCo's
+    mju_quat2Vel with dt = 1, short way (q and -q give the same vector, angle <= pi). Written as
+    2 atan2(s, w) / s * v (s = |v|) with a series branch near s = 0 so that it and its derivatives
+    are finite at the identity."""
+    q = jnp.where(q[0] < 0, -q, q)
+    w, v = q[0], q[1:]
+    s2 = jnp.dot(v, v)
+    small = s2 < 1e-8
+    s = jnp.sqrt(jnp.where(small, 1.0, s2))
+    ws = jnp.where(small, w, 1.0)                           # w ~ 1 on the series branch
+    series = 2.0 * (1.0 / ws - s2 / (3.0 * ws ** 3) + s2 * s2 / (5.0 * ws ** 5))
+    return jnp.where(small, series, 2.0 * jnp.arctan2(s, w) / s) * v
+
+
 def skew(v):
     return jnp.array([[0.0, -v[2], v[1]], [v[2], 0.0, -v[0]], [-v[1], v[0], 0.0]])
 
@@ -460,6 +479,89 @@ class RigidBodyModel:
             elif n.jtype != NONE:
                 out = out.at[n.qadr].set(q[n.qadr] + dt * qd[n.dadr])
         return out
+
+    # ------------------------------------------------------------------ additions for hard contact
+    def difference(self, q0, q1):
+        """MuJoCo's mj_differentiatePos with dt = 1: the tangent vector d (nv) with
+        integrate_position(q0, d, 1) == q1. Slide / hinge: q1 - q0 (no angle wrapping, as MuJoCo).
+        Free: world linear q1 - q0, body-frame angular log(q0^-1 q1); ball: log(q0^-1 q1). The
+        quaternion log takes the short way (angle <= pi) and is smooth at d = 0 (`quat_log`)."""
+        q0, q1 = jnp.asarray(q0), jnp.asarray(q1)
+        d = jnp.zeros(self.nv)
+        for n in self.nodes:
+            if n.jtype == FREE:
+                d = d.at[n.dadr:n.dadr + 3].set(q1[n.qadr:n.qadr + 3] - q0[n.qadr:n.qadr + 3])
+                d = d.at[n.dadr + 3:n.dadr + 6].set(quat_log(quat_mul(quat_conj(q0[n.qadr + 3:n.qadr + 7]),
+                                                                      q1[n.qadr + 3:n.qadr + 7])))
+            elif n.jtype == BALL:
+                d = d.at[n.dadr:n.dadr + 3].set(quat_log(quat_mul(quat_conj(q0[n.qadr:n.qadr + 4]),
+                                                                  q1[n.qadr:n.qadr + 4])))
+            elif n.jtype != NONE:
+                d = d.at[n.dadr].set(q1[n.qadr] - q0[n.qadr])
+        return d
+
+    def mass_matrix(self, q):
+        """Joint-space inertia M(q) (nv, nv) by the composite-rigid-body algorithm in body
+        coordinates, plus armature: MuJoCo's mj_fullM. Only the blocks of dof pairs on one
+        root-to-leaf path are written (the rest stay structural zeros), so the CasADi pattern
+        is the kinematic tree's. Free-joint columns follow MuJoCo's qvel (world linear, body
+        angular): their motion subspace maps qvel to the body twist [w; R^T v]."""
+        q = jnp.asarray(q)
+        nodes = self.nodes
+        N = len(nodes)
+        X, S, Ic = [None] * N, [None] * N, [None] * N
+        for i, n in enumerate(nodes):
+            X[i], S[i], _, _ = self._joint(n, q)
+            if n.jtype == FREE:
+                Rb = quat_to_mat(q[n.qadr + 3:n.qadr + 7])
+                Z, I3 = jnp.zeros((3, 3)), jnp.eye(3)
+                S[i] = jnp.block([[Z, I3], [Rb.T, Z]])
+            Ic[i] = jnp.asarray(n.inertia) if n.inertia is not None else jnp.zeros((6, 6))
+        for i in range(N - 1, -1, -1):
+            if nodes[i].parent >= 0:
+                Ic[nodes[i].parent] = Ic[nodes[i].parent] + X[i].T @ Ic[i] @ X[i]
+        M = jnp.zeros((self.nv, self.nv))
+        for i, n in enumerate(nodes):
+            if n.jtype == NONE:
+                continue
+            di = slice(n.dadr, n.dadr + n.ndof)
+            F = Ic[i] @ S[i]
+            M = M.at[di, di].set(S[i].T @ F)
+            j = i
+            while nodes[j].parent >= 0:
+                F = X[j].T @ F
+                j = nodes[j].parent
+                if nodes[j].jtype == NONE:
+                    continue
+                dj = slice(nodes[j].dadr, nodes[j].dadr + nodes[j].ndof)
+                blk = F.T @ S[j]
+                M = M.at[di, dj].set(blk)
+                M = M.at[dj, di].set(blk.T)
+        return M + jnp.diag(jnp.asarray(self.armature))
+
+    def body_twist(self, q, qd, bodies=None):
+        """(len(bodies), 6) velocity of each body frame, [linear velocity of the body origin;
+        angular velocity], world axes: body_jacobian(q)[bodies] @ qd. `bodies`: MuJoCo body ids
+        (default: all, row 0 the world)."""
+        J = self.body_jacobian(q)
+        J = J if bodies is None else J[np.asarray(bodies, int)]
+        return jnp.einsum("bij,j->bi", J, jnp.asarray(qd))
+
+    def generalized_force(self, q, wrench, bodies=None):
+        """Generalized force (nv) of external wrenches: sum_b Jb_b(q)^T W_b with Jb = body_jacobian.
+        W_b (row b of `wrench`, (len(bodies), 6)) is in world axes, [force; torque about the BODY
+        ORIGIN (MjData.xpos)]. MuJoCo's xfrc_applied is [force; torque about the centre of mass
+        (MjData.xipos)]: torque_origin = torque_com + (xipos - xpos) x force. `bodies`: MuJoCo
+        body ids (default: all)."""
+        J = self.body_jacobian(q)
+        J = J if bodies is None else J[np.asarray(bodies, int)]
+        return jnp.einsum("bij,bi->j", J, jnp.asarray(wrench))
+
+    def inverse_dynamics_wrench(self, q, qd, qdd, wrench, bodies=None):
+        """inverse_dynamics(q, qd, qdd) - generalized_force(q, wrench, bodies): what the joints
+        must supply when external wrenches (convention in `generalized_force`) also act on the
+        bodies. `inverse_dynamics` itself is unchanged."""
+        return self.inverse_dynamics(q, qd, qdd) - self.generalized_force(q, wrench, bodies)
 
 
 def load(path: str) -> RigidBodyModel:
